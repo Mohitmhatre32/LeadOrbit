@@ -1,13 +1,40 @@
+import re
+
 from rest_framework import serializers
 from django.core.exceptions import ValidationError as DjangoValidationError
 
-from .models import BlockedDomain, Lead, LeadImportJob, Tag, LeadTag, validate_domain
+from .models import BlockedDomain, Lead, LeadImportJob, LeadScrapeJob, Tag, LeadTag, validate_domain
+
+# Matches common phone formats: +1234567890, (123) 456-7890, 123-456-7890,
+# 123.456.7890, 123 456 7890, +1 (123) 456-7890, +1-123-456-7890,
+# +33 6 12 34 56 78, etc.
+PHONE_REGEX = re.compile(
+    r'^(?:\+?\d{1,3}[\s\-]?)?'    # optional country code with its separator
+    r'(?:\(\d{1,4}\)|\d{1,4})'    # area code: fully parenthesized or plain
+    r'(?:[\s.\-]?\d{1,4}){1,5}$'  # remaining digit groups (1-5 groups)
+)
+
+
+def _request_organization(serializer):
+    request = serializer.context.get('request')
+    return getattr(getattr(request, 'user', None), 'organization', None)
 
 
 class TagSerializer(serializers.ModelSerializer):
     class Meta:
         model = Tag
         fields = ['id', 'name', 'color']
+
+    def validate_name(self, value):
+        value = value.strip()
+        organization = _request_organization(self)
+        if organization is not None:
+            duplicates = Tag.objects.filter(organization=organization, name__iexact=value)
+            if self.instance is not None:
+                duplicates = duplicates.exclude(pk=self.instance.pk)
+            if duplicates.exists():
+                raise serializers.ValidationError('A tag with this name already exists.')
+        return value
 
 
 class LeadSerializer(serializers.ModelSerializer):
@@ -29,9 +56,47 @@ class LeadSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['organization', 'score']
 
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+
+        string_fields = [
+            'email', 'first_name', 'last_name',
+            'company', 'phone', 'linkedin_url',
+        ]
+
+        for field in string_fields:
+            value = attrs.get(field)
+            if isinstance(value, str):
+                attrs[field] = value.strip()
+
+        return attrs
+
+    def validate_phone(self, value):
+        """Reject phone numbers that don't look like a real phone number."""
+        if not value:
+            return value
+        value = value.strip()
+        if not PHONE_REGEX.match(value):
+            raise serializers.ValidationError(
+                'Enter a valid phone number (e.g. +1234567890 or (123) 456-7890).'
+            )
+        return value
+
+    def validate_email(self, value):
+        # Checked here so a duplicate is a 400, not an IntegrityError (500) from the
+        # (organization, email) constraint; case-insensitive so one person isn't emailed twice.
+        organization = _request_organization(self)
+        if organization is not None:
+            duplicates = Lead.objects.filter(organization=organization, email__iexact=value)
+            if self.instance is not None:
+                duplicates = duplicates.exclude(pk=self.instance.pk)
+            if duplicates.exists():
+                raise serializers.ValidationError('A lead with this email already exists.')
+        return value
+
     def get_tags(self, obj):
-        tags = Tag.objects.filter(tagged_leads__lead=obj)
-        return TagSerializer(tags, many=True).data
+        # LeadViewSet prefetches lead_tags__tag, so listing leads doesn't query per lead.
+        return TagSerializer([link.tag for link in obj.lead_tags.all()], many=True).data
 
     def _set_tags(self, lead, tag_ids):
         """Replace the lead's tags with the given list of Tag UUIDs."""
@@ -104,3 +169,39 @@ class BlockedDomainSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({'domain': 'This domain is already blocked.'})
 
         return attrs
+
+
+class LeadScrapeJobSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = LeadScrapeJob
+        fields = [
+            'id',
+            'query',
+            'limit',
+            'sources',
+            'status',
+            'leads_found',
+            'progress_message',
+            'error_message',
+            'started_at',
+            'completed_at',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+
+class LeadScrapeCreateSerializer(serializers.Serializer):
+    ALLOWED_SOURCES = ('google_maps', 'yellowpages', 'web_search')
+
+    query = serializers.CharField(max_length=255, trim_whitespace=True)
+    limit = serializers.IntegerField(min_value=1, max_value=200, default=50)
+    sources = serializers.ListField(
+        child=serializers.ChoiceField(choices=ALLOWED_SOURCES),
+        required=False,
+        default=list,
+    )
+
+    def validate_query(self, value):
+        if not value or len(value.strip()) < 2:
+            raise serializers.ValidationError('Search query must be at least 2 characters.')
+        return value.strip()

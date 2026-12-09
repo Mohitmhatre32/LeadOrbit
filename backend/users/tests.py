@@ -45,6 +45,7 @@ class AuthMeViewTests(APITestCase):
             '/api/v1/auth/me/',
             {
                 'organization_name': 'Org After',
+                'current_password': 'StrongPass123!',
                 'new_password': 'EvenStronger123!',
             },
             format='json',
@@ -73,7 +74,7 @@ class AuthMeViewTests(APITestCase):
 
         response = self.client.patch(
             '/api/v1/auth/me/',
-            {'new_password': 'MemberStrong123!'},
+            {'current_password': 'StrongPass123!', 'new_password': 'MemberStrong123!'},
             format='json',
         )
 
@@ -104,3 +105,150 @@ class AuthMeViewTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
         self.assertTrue(Organization.objects.filter(id=self.organization.id).exists())
         self.assertTrue(User.objects.filter(id=self.user.id).exists())
+
+    def test_password_change_requires_current_password_and_changes_nothing_without_it(self):
+        for current_password in (None, 'WrongPass123!'):
+            payload = {'organization_name': 'Should Not Stick', 'new_password': 'EvenStronger123!'}
+            if current_password:
+                payload['current_password'] = current_password
+
+            response = self.client.patch('/api/v1/auth/me/', payload, format='json')
+
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertIn('current_password', response.data)
+            self.user.refresh_from_db()
+            self.organization.refresh_from_db()
+            self.assertTrue(self.user.check_password('StrongPass123!'))
+            self.assertEqual(self.organization.name, 'Org Before')
+
+    def test_me_reports_whether_a_gemini_key_is_saved_without_revealing_it(self):
+        self.organization.gemini_api_key = 'AIza-secret-key'
+        self.organization.save(update_fields=['gemini_api_key'])
+
+        response = self.client.get('/api/v1/auth/me/')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(response.data['organization']['has_gemini_api_key'])
+        self.assertNotIn('gemini_api_key', response.data['organization'])
+        self.assertNotIn('AIza-secret-key', response.content.decode('utf-8'))
+
+    def test_admin_can_remove_saved_gemini_key_with_empty_string(self):
+        self.organization.gemini_api_key = 'AIza-secret-key'
+        self.organization.save(update_fields=['gemini_api_key'])
+
+        response = self.client.patch('/api/v1/auth/me/', {'gemini_api_key': ''}, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(response.data['organization']['has_gemini_api_key'])
+        self.organization.refresh_from_db()
+        self.assertIsNone(self.organization.gemini_api_key)
+
+    def test_patch_me_without_gemini_key_leaves_saved_key_untouched(self):
+        self.organization.gemini_api_key = 'AIza-secret-key'
+        self.organization.save(update_fields=['gemini_api_key'])
+
+        response = self.client.patch(
+            '/api/v1/auth/me/',
+            {'organization_name': 'Org After'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.organization.refresh_from_db()
+        self.assertEqual(self.organization.gemini_api_key, 'AIza-secret-key')
+        self.assertTrue(response.data['organization']['has_gemini_api_key'])
+
+
+class RegistrationAndLoginTests(APITestCase):
+    def test_register_rejects_weak_password_without_creating_an_organization(self):
+        response = self.client.post(
+            '/api/v1/auth/register/',
+            {'email': 'new@example.com', 'password': '12345678', 'organization_name': 'Weak Org'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('password', response.data)
+        self.assertFalse(Organization.objects.filter(name='Weak Org').exists())
+        self.assertFalse(User.objects.filter(email='new@example.com').exists())
+
+    def test_login_accepts_email_in_any_case(self):
+        organization = Organization.objects.create(name='Case Org')
+        User.objects.create_user(
+            email='Founder@Example.com',
+            password='StrongPass123!',
+            organization=organization,
+            role=User.ROLE_ADMIN,
+        )
+
+        response = self.client.post(
+            '/api/v1/token/',
+            {'email': 'founder@example.com', 'password': 'StrongPass123!'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('access', response.data)
+
+    def test_login_still_rejects_wrong_password(self):
+        organization = Organization.objects.create(name='Case Org')
+        User.objects.create_user(
+            email='founder@example.com',
+            password='StrongPass123!',
+            organization=organization,
+            role=User.ROLE_ADMIN,
+        )
+
+        response = self.client.post(
+            '/api/v1/token/',
+            {'email': 'FOUNDER@example.com', 'password': 'WrongPass123!'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+class EmailVerificationFlowTests(APITestCase):
+    def test_full_email_verification_flow(self):
+        from django.core import mail
+        from django.test import override_settings
+        from users.models import User
+
+        with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
+            reg_res = self.client.post(
+                '/api/v1/auth/register/',
+                {
+                    'email': 'verifyme@example.com',
+                    'password': 'StrongPassword123!',
+                    'organization_name': 'Verify Org',
+                },
+                format='json',
+            )
+        self.assertEqual(reg_res.status_code, 201)
+        self.assertFalse(reg_res.data['user']['is_email_verified'])
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn('token=', mail.outbox[0].body)
+
+        token = mail.outbox[0].body.split('token=')[1].strip()
+        access_token = reg_res.data['access']
+
+        # Unverified user is blocked from protected API endpoints
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {access_token}')
+        blocked_res = self.client.get('/api/v1/leads/')
+        self.assertEqual(blocked_res.status_code, 403)
+
+        # Verify email with signed token
+        verify_res = self.client.get(f'/api/v1/auth/verify-email/{token}/')
+        self.assertEqual(verify_res.status_code, 200)
+        self.assertTrue(verify_res.data['is_email_verified'])
+
+        user = User.objects.get(email='verifyme@example.com')
+        self.assertTrue(user.is_email_verified)
+
+        # Verified user can now access protected API endpoints
+        allowed_res = self.client.get('/api/v1/leads/')
+        self.assertEqual(allowed_res.status_code, 200)
+
+    def test_invalid_verification_token_returns_400(self):
+        res = self.client.get('/api/v1/auth/verify-email/invalid-token/')
+        self.assertEqual(res.status_code, 400)

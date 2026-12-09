@@ -122,14 +122,55 @@ class CustomMailboxAccountSerializer(serializers.Serializer):
         return attrs
 
 
+def _google_consent_url(request, user, frontend_origin_candidate=''):
+    """Google consent screen URL whose signed state links the callback back to this user."""
+    frontend_origin = _sanitize_frontend_base(request, frontend_origin_candidate)
+    state_data = signing.dumps({
+        'user_id': str(user.id),
+        'org_id': str(user.organization_id),
+        'frontend_origin': frontend_origin,
+    }, salt=GOOGLE_OAUTH_STATE_SALT)
+
+    params = {
+        'client_id': settings.GOOGLE_CLIENT_ID,
+        'redirect_uri': settings.GOOGLE_REDIRECT_URI,
+        'response_type': 'code',
+        'scope': ' '.join(settings.GOOGLE_SCOPES),
+        'access_type': 'offline',   # gets us a refresh_token
+        'prompt': 'consent',        # always show consent to get refresh_token
+        'state': state_data,
+    }
+    return f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}"
+
+
+class GoogleOAuthStartView(APIView):
+    """
+    POST /api/v1/auth/google/start/
+    Returns the Google consent URL for the signed-in user. The frontend calls
+    this with its usual Authorization header and then navigates to the URL, so
+    the access token never travels in a URL (where server logs and browser
+    history would keep it).
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        if not settings.GOOGLE_CLIENT_ID or not settings.GOOGLE_CLIENT_SECRET:
+            return Response(
+                {'detail': 'Google sign-in is not configured on this server (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET).'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        url = _google_consent_url(request, request.user, request.data.get('frontend_origin', ''))
+        logger.info(f"[OAuth Start] Issued Google consent URL for user {request.user.email}")
+        return Response({'url': url})
+
+
 class GoogleOAuthLoginView(APIView):
     """
     GET /api/v1/auth/google/login?token=<jwt>
     Redirects the user to Google's OAuth2 consent screen.
 
-    The user's JWT is passed as a query parameter since this is a
-    browser navigation (not an XHR), so Authorization headers can't be sent.
-    The JWT is decoded to extract user/org identity for the state parameter.
+    Kept for older frontends: the JWT travels as a query parameter because this
+    is a browser navigation. New code should use GoogleOAuthStartView instead.
     """
     permission_classes = [AllowAny]
 
@@ -159,23 +200,7 @@ class GoogleOAuthLoginView(APIView):
             return _frontend_settings_redirect(request, google_auth='error', reason='not_logged_in')
 
         # Encode user identity in state so callback can link to correct user
-        frontend_origin = _sanitize_frontend_base(request, request.GET.get('frontend_origin', ''))
-        state_data = signing.dumps({
-            'user_id': str(user.id),
-            'org_id': str(user.organization_id),
-            'frontend_origin': frontend_origin,
-        }, salt=GOOGLE_OAUTH_STATE_SALT)
-
-        params = {
-            'client_id': settings.GOOGLE_CLIENT_ID,
-            'redirect_uri': settings.GOOGLE_REDIRECT_URI,
-            'response_type': 'code',
-            'scope': ' '.join(settings.GOOGLE_SCOPES),
-            'access_type': 'offline',   # gets us a refresh_token
-            'prompt': 'consent',        # always show consent to get refresh_token
-            'state': state_data,
-        }
-        url = f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}"
+        url = _google_consent_url(request, user, request.GET.get('frontend_origin', ''))
         logger.info(f"[OAuth Login] Redirecting user {user.email} to Google consent screen")
         return redirect(url)
 
@@ -362,7 +387,10 @@ class GoogleOAuthCallbackView(APIView):
                 existing.token_expiry = token_expiry
                 existing.provider = 'GOOGLE'
                 existing.connected_by = user
-                existing.save()
+                fields = ['access_token', 'token_expiry', 'provider', 'connected_by', 'updated_at']
+                if refresh_token:
+                    fields.append('refresh_token')
+                existing.save(update_fields=fields)
                 action = 'updated'
                 logger.info(
                     f"[OAuth Callback] Updated sender account: {google_email} "
@@ -378,6 +406,7 @@ class GoogleOAuthCallbackView(APIView):
                     refresh_token=refresh_token or '',
                     token_expiry=token_expiry,
                     provider='GOOGLE',
+                    **ConnectedEmailAccount.initial_warmup_fields(org.global_daily_send_limit),
                 )
                 account.save()
                 action = 'connected'
@@ -458,26 +487,31 @@ class ConnectedAccountsListView(APIView):
         payload = serializer.validated_data
 
         with transaction.atomic():
+            mailbox_fields = {
+                'access_token': '',
+                'refresh_token': None,
+                'token_expiry': None,
+                'smtp_host': payload['smtp_host'].strip(),
+                'smtp_port': payload['smtp_port'],
+                'smtp_username': payload['smtp_username'],
+                'smtp_password': payload['smtp_password'],
+                'smtp_use_tls': payload.get('smtp_use_tls', True),
+                'smtp_use_ssl': payload.get('smtp_use_ssl', False),
+                'imap_host': payload['imap_host'].strip(),
+                'imap_port': payload['imap_port'],
+                'imap_username': payload['imap_username'],
+                'imap_password': payload['imap_password'],
+                'imap_use_ssl': payload.get('imap_use_ssl', True),
+            }
             account, created = ConnectedEmailAccount._default_manager.update_or_create(
                 organization=org,
                 connected_by=request.user,
                 provider='CUSTOM',
                 email_address=payload['email_address'],
-                defaults={
-                    'access_token': '',
-                    'refresh_token': None,
-                    'token_expiry': None,
-                    'smtp_host': payload['smtp_host'].strip(),
-                    'smtp_port': payload['smtp_port'],
-                    'smtp_username': payload['smtp_username'],
-                    'smtp_password': payload['smtp_password'],
-                    'smtp_use_tls': payload.get('smtp_use_tls', True),
-                    'smtp_use_ssl': payload.get('smtp_use_ssl', False),
-                    'imap_host': payload['imap_host'].strip(),
-                    'imap_port': payload['imap_port'],
-                    'imap_username': payload['imap_username'],
-                    'imap_password': payload['imap_password'],
-                    'imap_use_ssl': payload.get('imap_use_ssl', True),
+                defaults=mailbox_fields,
+                create_defaults={
+                    **mailbox_fields,
+                    **ConnectedEmailAccount.initial_warmup_fields(org.global_daily_send_limit),
                 },
             )
 

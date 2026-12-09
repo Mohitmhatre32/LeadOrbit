@@ -5,6 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Settings - LeadOrbit</title>
+    <script src="./theme-boot.js"></script>
     <meta name="description" content="LeadOrbit - Settings. Configure your account, integrations, API keys, and preferences.">
     <meta name="keywords" content="settings, account settings, integrations, API keys">
     <meta name="author" content="LeadOrbit Team">
@@ -100,8 +101,17 @@
                                 <input type="text" class="form-control" id="profile-role" disabled>
                             </div>
                             <div class="mb-3">
-                                <label class="form-label small text-muted fw-semibold">New Password</label>
-                                <input type="password" class="form-control" id="new-password" placeholder="Leave blank to keep current">
+                                <label class="form-label small text-muted fw-semibold" for="current-password">Current Password</label>
+                                <div class="input-group">
+                                    <input type="password" class="form-control" id="current-password" autocomplete="current-password" placeholder="Required only to change your password">
+                                    <button class="btn btn-outline-secondary" type="button" id="toggle-current-password" aria-label="Show current password">
+                                        <i class="bi bi-eye" aria-hidden="true"></i>
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label small text-muted fw-semibold" for="new-password">New Password</label>
+                                <input type="password" class="form-control" id="new-password" autocomplete="new-password" placeholder="Leave blank to keep current">
                             </div>
                             <button class="btn btn-primary" id="save-profile-btn">Save Changes</button>
                         </div>
@@ -125,7 +135,9 @@
                             </div>
                             <div class="mb-3">
                                 <label class="form-label small text-muted fw-semibold">Gemini API Key</label>
-                                <input type="password" class="form-control" id="gemini-api-key" placeholder="Enter your Gemini API Key">
+                                <input type="password" class="form-control" id="gemini-api-key" placeholder="Enter your Gemini API Key" autocomplete="off">
+                                <div id="gemini-key-status" class="form-text">No Gemini API key saved.</div>
+                                <button type="button" class="btn btn-outline-danger btn-sm mt-2 d-none" id="clear-gemini-key-btn">Clear Key</button>
                             </div>
                             <div class="mb-3 form-check form-switch">
                                 <input class="form-check-input" type="checkbox" id="enable-ai-personalization" checked>
@@ -256,10 +268,17 @@
 
     <script type="module" src="./main.js"></script>
     <script type="module">
-        import { fetchWithAuth, clearTokens } from './api.js';
+        import { fetchWithAuth, clearTokens, API_BASE } from './api.js';
 
-        const apiBaseUrl = (localStorage.getItem('api_base_url') || '').replace(/\/$/, '');
-        const isLocalhost = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+        function escapeHtml(value) {
+            return String(value ?? '').replace(/[&<>"']/g, (c) => ({
+                '&': '&amp;',
+                '<': '&lt;',
+                '>': '&gt;',
+                '"': '&quot;',
+                "'": '&#39;',
+            }[c]));
+        }
 
         function showConfirmModal(title, message, confirmLabel, onConfirm) {
             const modalHtml = `
@@ -267,15 +286,15 @@
                     <div class="modal-dialog">
                         <div class="modal-content">
                             <div class="modal-header">
-                                <h5 class="modal-title">${title}</h5>
+                                <h5 class="modal-title">${escapeHtml(title)}</h5>
                                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                             </div>
                             <div class="modal-body">
-                                <p>${message}</p>
+                                <p>${escapeHtml(message)}</p>
                             </div>
                             <div class="modal-footer">
                                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-                                <button type="button" class="btn btn-danger" id="dynamicConfirmBtn">${confirmLabel}</button>
+                                <button type="button" class="btn btn-danger" id="dynamicConfirmBtn">${escapeHtml(confirmLabel)}</button>
                             </div>
                         </div>
                     </div>
@@ -298,12 +317,12 @@
                     <div class="modal-dialog">
                         <div class="modal-content">
                             <div class="modal-header">
-                                <h5 class="modal-title">${title}</h5>
+                                <h5 class="modal-title">${escapeHtml(title)}</h5>
                                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                             </div>
                             <div class="modal-body">
-                                <p>${message}</p>
-                                <input type="text" class="form-control" id="dynamicPromptInput" placeholder="${placeholder}">
+                                <p>${escapeHtml(message)}</p>
+                                <input type="text" class="form-control" id="dynamicPromptInput" placeholder="${escapeHtml(placeholder)}">
                             </div>
                             <div class="modal-footer">
                                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
@@ -325,8 +344,21 @@
             modal.show();
         }
 
-        const defaultOAuthHost = isLocalhost ? 'http://127.0.0.1:8000' : 'https://leadorbit.onrender.com';
-        const oauthHost = apiBaseUrl ? apiBaseUrl.replace(/\/api\/v1$/, '') : defaultOAuthHost;
+        // Same host as the API ('' means this site's own origin, as in Docker).
+        const oauthHost = API_BASE.replace(/\/api\/v1$/, '');
+
+        // Server value of the AI personalization toggle, captured on load. The
+        // save handler only sends the toggle when it differs from this.
+        let initialAiPersonalization = true;
+
+        function updateGeminiKeyStatus(hasSavedKey) {
+            const input = document.getElementById('gemini-api-key');
+            const status = document.getElementById('gemini-key-status');
+            const clearBtn = document.getElementById('clear-gemini-key-btn');
+            if (input) input.placeholder = hasSavedKey ? 'Saved — enter a new key to replace it' : 'Enter your Gemini API Key';
+            if (status) status.textContent = hasSavedKey ? 'Saved — enter a new key to replace it.' : 'No Gemini API key saved.';
+            if (clearBtn) clearBtn.classList.toggle('d-none', !hasSavedKey);
+        }
 
         function copyToClipboard(text, button) {
             navigator.clipboard.writeText(text).then(() => {
@@ -378,13 +410,13 @@
                         <div class="d-flex align-items-center gap-2">
                             <i class="bi ${accountIcon(account.provider)} fs-5" aria-hidden="true"></i>
                             <div>
-                                <div class="fw-semibold small">${account.email}</div>
-                                <div class="text-muted" style="font-size:0.75rem;">${account.provider_display || account.provider}${account.provider === 'CUSTOM' ? ' &middot; SMTP + IMAP' : ' &middot; Connected'}</div>
+                                <div class="fw-semibold small">${escapeHtml(account.email)}</div>
+                                <div class="text-muted" style="font-size:0.75rem;">${escapeHtml(account.provider_display || account.provider)}${account.provider === 'CUSTOM' ? ' &middot; SMTP + IMAP' : ' &middot; Connected'}</div>
                             </div>
                         </div>
                         <div class="d-flex align-items-center gap-2">
                             <span class="badge bg-success-subtle text-success"><i class="bi bi-check-circle me-1" aria-hidden="true"></i>Active</span>
-                            <button type="button" class="btn btn-sm btn-outline-danger delete-account-btn" data-account-id="${account.id}">
+                            <button type="button" class="btn btn-sm btn-outline-danger delete-account-btn" data-account-id="${escapeHtml(account.id)}">
                                 Remove
                             </button>
                         </div>
@@ -425,6 +457,9 @@
                     if (user.organization) {
                         document.getElementById('org-name').value = user.organization.name;
                         document.getElementById('org-id').value = user.organization.id;
+                        updateGeminiKeyStatus(user.organization.has_gemini_api_key === true);
+                        initialAiPersonalization = user.organization.enable_ai_personalization !== false;
+                        document.getElementById('enable-ai-personalization').checked = initialAiPersonalization;
                     }
                 }
             } catch (e) {
@@ -437,22 +472,65 @@
                 copyToClipboard(orgId, copyOrgBtn);
             });
 
+            const toggleCurrentBtn = document.getElementById('toggle-current-password');
+            toggleCurrentBtn?.addEventListener('click', () => {
+                const input = document.getElementById('current-password');
+                const show = input.type === 'password';
+                input.type = show ? 'text' : 'password';
+                toggleCurrentBtn.querySelector('i').className = show ? 'bi bi-eye-slash' : 'bi bi-eye';
+                toggleCurrentBtn.setAttribute('aria-label', show ? 'Hide current password' : 'Show current password');
+            });
+
+            const clearKeyBtn = document.getElementById('clear-gemini-key-btn');
+            clearKeyBtn?.addEventListener('click', () => {
+                showConfirmModal('Clear Gemini API Key', 'Remove the saved Gemini API key from this organization? AI personalization will stop working until a new key is added.', 'Clear Key', async () => {
+                    try {
+                        const res = await fetchWithAuth('/auth/me/', { method: 'PATCH', body: JSON.stringify({ gemini_api_key: '' }) });
+                        if (!res.ok) {
+                            alert('Could not clear the key right now.');
+                            return;
+                        }
+                        document.getElementById('gemini-api-key').value = '';
+                        updateGeminiKeyStatus(false);
+                        alert('Gemini API key cleared.');
+                    } catch (e) {
+                        alert('Could not clear the key right now.');
+                    }
+                });
+            });
+
             const saveBtn = document.getElementById('save-profile-btn');
             if (saveBtn) {
                 saveBtn.addEventListener('click', async () => {
                     const organization_name = document.getElementById('org-name').value.trim();
                     const new_password = document.getElementById('new-password').value;
+                    const current_password = document.getElementById('current-password').value;
+                    // The API requires the current password whenever a new one is set.
+                    if (new_password && !current_password) {
+                        alert('Enter your current password to set a new password.');
+                        document.getElementById('current-password').focus();
+                        return;
+                    }
                     const gemini_api_key = document.getElementById('gemini-api-key').value.trim();
                     const enable_ai_personalization = document.getElementById('enable-ai-personalization').checked;
                     const payload = {};
                     if (organization_name) payload.organization_name = organization_name;
-                    if (new_password) payload.new_password = new_password;
-                    if (Object.keys(payload).length === 0 && gemini_api_key === '' && enable_ai_personalization === true) {
+                    if (new_password) {
+                        payload.new_password = new_password;
+                        payload.current_password = current_password;
+                    }
+                    // Only send a key when the user typed a new one. An empty field means
+                    // "keep the saved key", so the field is left out entirely.
+                    if (gemini_api_key) payload.gemini_api_key = gemini_api_key;
+                    // Only send the toggle when it actually changed, so turning it on or
+                    // off alone is no longer dropped by the "Nothing to update" check.
+                    if (enable_ai_personalization !== initialAiPersonalization) {
+                        payload.enable_ai_personalization = enable_ai_personalization;
+                    }
+                    if (Object.keys(payload).length === 0) {
                         alert('Nothing to update.');
                         return;
                     }
-                    payload.gemini_api_key = gemini_api_key || null;
-                    payload.enable_ai_personalization = enable_ai_personalization;
                     saveBtn.disabled = true;
                     saveBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>Saving...';
                     try {
@@ -462,14 +540,18 @@
                         });
                         if (!res.ok) {
                             const err = await res.json().catch(() => ({}));
-                            const msg = err.new_password?.[0] || err.organization_name?.[0] || err.detail || 'Failed to save settings.';
+                            const msg = err.current_password?.[0] || err.new_password?.[0] || err.organization_name?.[0] || err.detail || 'Failed to save settings.';
                             alert(msg);
                         } else {
                             const updated = await res.json();
                             if (updated.organization) {
                                 document.getElementById('org-name').value = updated.organization.name || organization_name;
+                                updateGeminiKeyStatus(updated.organization.has_gemini_api_key === true);
+                                initialAiPersonalization = updated.organization.enable_ai_personalization !== false;
                             }
+                            document.getElementById('current-password').value = '';
                             document.getElementById('new-password').value = '';
+                            document.getElementById('gemini-api-key').value = '';
                             alert('Settings saved.');
                         }
                     } catch (e) {
@@ -635,3 +717,4 @@
 </body>
 
 </html>
+

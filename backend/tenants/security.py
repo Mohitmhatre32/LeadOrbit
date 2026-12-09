@@ -1,51 +1,127 @@
 """
 Security middleware for rate limiting and request hardening.
 """
-import time
+import ipaddress
 import logging
+import threading
+import time
+
+from django.conf import settings
+from django.core.cache import cache
 from django.http import JsonResponse
 from django.utils.deprecation import MiddlewareMixin
 
 logger = logging.getLogger(__name__)
 
+
+def _parse_ip(value):
+    try:
+        return ipaddress.ip_address((value or '').strip().strip('[]'))
+    except ValueError:
+        return None
+
+
+# Set by Cloudflare's edge, which overwrites any client-supplied value. Render
+# sits behind Cloudflare, and so does the Docker stack when it runs through a
+# Cloudflare Tunnel; deploy/Caddyfile strips both headers from direct traffic.
+TRUSTED_CLIENT_IP_HEADERS = ('HTTP_CF_CONNECTING_IP', 'HTTP_TRUE_CLIENT_IP')
+
+
+def get_client_ip(request):
+    """
+    Best-effort client IP for rate limiting.
+
+    Without a Cloudflare header, use the right-most public address in
+    X-Forwarded-For: proxies append the address they saw, while left-most
+    entries are client-supplied and trivially spoofed.
+    """
+    for header in TRUSTED_CLIENT_IP_HEADERS:
+        ip = _parse_ip(request.META.get(header))
+        if ip:
+            return str(ip)
+
+    forwarded = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    for raw in reversed(forwarded.split(',')):
+        ip = _parse_ip(raw)
+        if ip and ip.is_global:
+            return str(ip)
+    return request.META.get('REMOTE_ADDR', '0.0.0.0')
+
+
 class RateLimitMiddleware(MiddlewareMixin):
     """
-    Simple in-memory rate limiter for API endpoints.
-    Limits each IP to a max number of requests per window.
+    Redis-backed (via Django cache) rate limiter for API endpoints with
+    per-endpoint limits and graceful in-memory fallback if Redis is unavailable.
     """
-    # { ip_address: [timestamp1, timestamp2, ...] }
-    _requests = {}
-    MAX_REQUESTS = 100  # per window
     WINDOW_SECONDS = 60
+    AUTH_PATH_PREFIXES = (
+        '/api/v1/token/',
+        '/api/v1/auth/register/',
+        '/api/v1/auth/login/',
+    )
+    # Fallback in-memory store used only when cache/Redis is unavailable
+    _requests = {}
+    _lock = threading.Lock()
+    _last_sweep = 0.0
+
+    def _get_limit_and_scope(self, path):
+        if any(path.startswith(prefix) for prefix in self.AUTH_PATH_PREFIXES):
+            limit = int(getattr(settings, 'AUTH_RATE_LIMIT_PER_MINUTE', 20) or 0)
+            return limit, 'auth'
+        limit = int(getattr(settings, 'API_RATE_LIMIT_PER_MINUTE', 100) or 0)
+        return limit, 'api'
 
     def process_request(self, request):
         if not request.path.startswith('/api/'):
             return None
 
-        ip = self._get_client_ip(request)
-        now = time.time()
+        max_requests, scope = self._get_limit_and_scope(request.path)
+        if max_requests <= 0:
+            return None
 
-        # Clean old entries
-        if ip in self._requests:
-            self._requests[ip] = [t for t in self._requests[ip] if now - t < self.WINDOW_SECONDS]
-        else:
-            self._requests[ip] = []
+        ip = get_client_ip(request)
+        cache_key = f"rl:{scope}:{ip}"
 
-        if len(self._requests[ip]) >= self.MAX_REQUESTS:
-            logger.warning(f"Rate limit exceeded for IP: {ip}")
+        try:
+            cache.add(cache_key, 0, timeout=self.WINDOW_SECONDS)
+            try:
+                count = cache.incr(cache_key)
+            except ValueError:
+                cache.set(cache_key, 1, timeout=self.WINDOW_SECONDS)
+                count = 1
+            limited = count > max_requests
+        except Exception as exc:
+            logger.warning("Redis/cache rate-limit error (%s); using in-memory fallback.", exc)
+            limited = self._fallback_is_limited(f"{scope}:{ip}", max_requests)
+
+        if limited:
+            logger.warning("Rate limit exceeded for IP: %s (scope=%s)", ip, scope)
             return JsonResponse(
                 {'error': 'Too many requests. Please slow down.'},
-                status=429
+                status=429,
             )
-
-        self._requests[ip].append(now)
         return None
 
-    def _get_client_ip(self, request):
-        x_forwarded = request.META.get('HTTP_X_FORWARDED_FOR')
-        if x_forwarded:
-            return x_forwarded.split(',')[0].strip()
-        return request.META.get('REMOTE_ADDR', '0.0.0.0')
+    def _fallback_is_limited(self, key, max_requests):
+        now = time.time()
+        with self._lock:
+            self._sweep_idle_clients(now)
+            recent = [t for t in self._requests.get(key, []) if now - t < self.WINDOW_SECONDS]
+            if len(recent) >= max_requests:
+                self._requests[key] = recent
+                return True
+            recent.append(now)
+            self._requests[key] = recent
+            return False
+
+    @classmethod
+    def _sweep_idle_clients(cls, now):
+        """Forget clients that have been quiet for a full window so memory stays bounded."""
+        if now - cls._last_sweep < cls.WINDOW_SECONDS:
+            return
+        cls._last_sweep = now
+        for ip in [ip for ip, stamps in cls._requests.items() if not stamps or now - stamps[-1] >= cls.WINDOW_SECONDS]:
+            del cls._requests[ip]
 
 
 class SecurityHeadersMiddleware(MiddlewareMixin):
