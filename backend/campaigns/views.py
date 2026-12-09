@@ -1,27 +1,45 @@
+import hmac
 import logging
-
-
 import urllib.parse
-from django.core.signing import Signer, BadSignature
+import uuid
+from datetime import timedelta
+from html import escape
+
+from django.core.exceptions import ValidationError
+from django.db.models import BooleanField, ExpressionWrapper, Q
 from django.http import HttpResponseRedirect, HttpResponseBadRequest
-# ------------------------------------------
+from django.utils import timezone
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_http_methods
 
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from users.permissions import IsEmailVerified
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from leads.models import Lead
+from tenants.throttles import TenantAIThrottle, TenantRateThrottle
 from users.permissions import IsOrgManager
 
 from .models import Campaign, CampaignLead, SequenceStep, EmailTemplate
 from .serializers import CampaignSerializer, SequenceStepSerializer, EmailTemplateSerializer
 
 logger = logging.getLogger(__name__)
+STALE_AFTER_DAYS = 14
+
+
+def _secret_matches(expected, provided):
+    """Constant-time comparison of a configured shared secret; an empty secret never matches."""
+    expected = (expected or '').strip()
+    provided = (provided or '').strip()
+    return bool(expected) and hmac.compare_digest(expected.encode('utf-8'), provided.encode('utf-8'))
+
 
 class CampaignViewSet(viewsets.ModelViewSet):
     serializer_class = CampaignSerializer
     queryset = Campaign.objects.all()
+    throttle_classes = (TenantRateThrottle,)
     manager_actions = frozenset({
         'create',
         'update',
@@ -32,6 +50,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
         'pause',
         'resume',
     })
+    resource_intensive_actions = frozenset({'enroll', 'launch', 'process_now'})
 
     def get_permissions(self):
         permissions = super().get_permissions()
@@ -39,11 +58,28 @@ class CampaignViewSet(viewsets.ModelViewSet):
             permissions.append(IsOrgManager())
         return permissions
 
+    def get_throttles(self):
+        throttles = super().get_throttles()
+        if self.action in self.resource_intensive_actions:
+            throttles.append(TenantAIThrottle())
+        return throttles
+
     def get_queryset(self):
+        cutoff = timezone.now() - timedelta(days=STALE_AFTER_DAYS)
         return (
             Campaign.objects.filter(organization=self.request.user.organization)
             .select_related('connected_account')
             .prefetch_related('steps', 'enrolled_leads')
+            .annotate(
+                is_stale=ExpressionWrapper(
+                    Q(status='ACTIVE')
+                    & (
+                        Q(last_sent_at__lt=cutoff)
+                        | Q(last_sent_at__isnull=True, created_at__lt=cutoff)
+                    ),
+                    output_field=BooleanField(),
+                )
+            )
         )
 
     def perform_create(self, serializer):
@@ -53,7 +89,23 @@ class CampaignViewSet(viewsets.ModelViewSet):
     def enroll(self, request, pk=None):
         campaign = self.get_object()
         lead_ids = request.data.get('lead_ids', [])
-        
+        if not isinstance(lead_ids, list):
+            return Response(
+                {"error": "lead_ids must be a list of valid UUID strings."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            for lead_id in lead_ids:
+                if not isinstance(lead_id, str):
+                    raise ValueError("lead_ids must contain UUID strings.")
+                uuid.UUID(lead_id)
+        except (ValueError, TypeError, AttributeError):
+            return Response(
+                {"error": "lead_ids must be a list of valid UUID strings."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         enrolled_count = 0
         for lead_id in lead_ids:
             try:
@@ -129,6 +181,15 @@ class CampaignViewSet(viewsets.ModelViewSet):
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+
+        if not campaign.steps.exists():
+            return Response(
+                {
+                    "error": "Campaign has no sequence steps. Add at least one step before launching.",
+                    "campaign_id": str(campaign.id),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         enrolled_count = campaign.leads_count
         if enrolled_count == 0:
@@ -269,10 +330,13 @@ class CampaignViewSet(viewsets.ModelViewSet):
         """Get paginated list of enrolled leads with metrics."""
         campaign = self.get_object()
         status_filter = request.query_params.get('status')
-        limit = int(request.query_params.get('limit', 50))
-        offset = int(request.query_params.get('offset', 0))
+        try:
+            limit = min(max(int(request.query_params.get('limit', 50)), 1), 200)
+            offset = max(int(request.query_params.get('offset', 0)), 0)
+        except (TypeError, ValueError):
+            return Response({'error': 'limit and offset must be integers.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        leads_qs = campaign.enrolled_leads.select_related('lead').order_by('-updated_at')
+        leads_qs = campaign.enrolled_leads.select_related('lead', 'current_step').order_by('-updated_at')
 
         if status_filter:
             leads_qs = leads_qs.filter(status=status_filter)
@@ -286,7 +350,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
                 'email': cl.lead.email,
                 'status': cl.status,
                 'current_step': cl.current_step.step_order if cl.current_step else None,
-                'last_sent_at': cl.last_sent_message_id,
+                'last_sent_message_id': cl.last_sent_message_id,
                 'last_opened_at': cl.last_opened_at.isoformat() if cl.last_opened_at else None,
                 'last_clicked_at': cl.last_clicked_at.isoformat() if cl.last_clicked_at else None,
                 'last_replied_at': cl.last_replied_at.isoformat() if cl.last_replied_at else None,
@@ -332,6 +396,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
 class SequenceStepViewSet(viewsets.ModelViewSet):
     serializer_class = SequenceStepSerializer
     queryset = SequenceStep.objects.all()
+    throttle_classes = (TenantRateThrottle,)
     manager_actions = frozenset({'create', 'update', 'partial_update', 'destroy'})
 
     def get_permissions(self):
@@ -349,9 +414,10 @@ class SequenceStepViewSet(viewsets.ModelViewSet):
         serializer.save(campaign=campaign, organization=self.request.user.organization)
 
 class EmailTemplateViewSet(viewsets.ModelViewSet):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsEmailVerified]
     serializer_class = EmailTemplateSerializer
     queryset = EmailTemplate.objects.all()
+    throttle_classes = (TenantRateThrottle,)
 
     def get_queryset(self):
         return EmailTemplate.objects.filter(organization=self.request.user.organization)
@@ -368,8 +434,14 @@ class WebhookView(APIView):
     """
     Receives webhooks from email service provider (e.g. SendGrid/Mailgun)
     to track opens, clicks, bounces.
+
+    The caller proves it is our provider with the WEBHOOK_SECRET, sent as the
+    X-Webhook-Secret header or a ?token= query parameter (for providers that
+    only let you configure a URL). Without it anyone could mark any lead as
+    bounced or replied, in every organization.
     """
-    permission_classes = [AllowAny] # Webhooks need to be publicly accessible
+    permission_classes = [AllowAny]
+    authentication_classes = []
 
     @staticmethod
     def _extract_bounce_details(payload):
@@ -408,8 +480,12 @@ class WebhookView(APIView):
         }
     
     def post(self, request, *args, **kwargs):
+        provided = request.headers.get('X-Webhook-Secret') or request.query_params.get('token')
+        if not _secret_matches(getattr(django_settings, 'WEBHOOK_SECRET', ''), provided):
+            return Response({'detail': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
+
         event_type = (request.data.get('event') or '').strip().lower()
-        lead_email = request.data.get('email')
+        lead_email = str(request.data.get('email') or '').strip()
         message_id = request.data.get('message_id') or request.data.get('messageId')
         bounce_details = self._extract_bounce_details(request.data)
         
@@ -422,7 +498,7 @@ class WebhookView(APIView):
 
                 # Find active campaign lead matching this email
                 base_qs = CampaignLead.objects.filter(
-                    lead__email=lead_email,
+                    lead__email__iexact=lead_email,
                     status__in=tracked_statuses,
                 )
                 if message_id:
@@ -431,11 +507,12 @@ class WebhookView(APIView):
 
                 now = timezone.now()
                 from campaigns.tasks import (
-                    _campaign_has_condition_reply_yes_branch,
+                    _campaign_tracking_enabled,
                     _execute_condition_click_step,
                     _execute_condition_open_step,
-                    _execute_condition_reply_step,
+                    _handle_detected_campaign_reply,
                     _mark_campaign_lead_bounced,
+                    _queue_outgoing_webhook,
                 )
 
                 for cl in cleads:
@@ -448,25 +525,30 @@ class WebhookView(APIView):
                             bounce_reason=bounce_details['bounce_reason'],
                         )
                     elif event_type == 'reply':
-                        cl.last_replied_at = now
-                        # Only hard-stop if there is no reply-yes branch configured.
-                        if not _campaign_has_condition_reply_yes_branch(cl.campaign):
-                            cl.status = 'REPLIED'
-                            cl.current_step = None
-                            cl.next_execution_time = None
-                            cl.save(update_fields=['status', 'current_step', 'next_execution_time', 'last_replied_at'])
-                        else:
-                            cl.save(update_fields=['last_replied_at'])
-                            if cl.current_step and cl.current_step.channel_type == 'CONDITION_REPLY':
-                                _execute_condition_reply_step(cl, cl.current_step, now=now)
-                    elif event_type == 'open':
+                        reply_text = (
+                            request.data.get('body')
+                            or request.data.get('text')
+                            or request.data.get('snippet')
+                            or request.data.get('message')
+                            or ''
+                        )
+                        _handle_detected_campaign_reply(cl, now=now, reply_text=str(reply_text))
+                    elif event_type == 'open' and _campaign_tracking_enabled(cl.campaign, 'track_opens'):
                         cl.last_opened_at = now
                         cl.save(update_fields=['last_opened_at'])
+                        from django.db import transaction
+                        transaction.on_commit(
+                            lambda cl=cl, now=now: _queue_outgoing_webhook(cl, 'email.opened', now=now)
+                        )
                         if cl.current_step and cl.current_step.channel_type == 'CONDITION_OPEN':
                             _execute_condition_open_step(cl, cl.current_step, now=now)
-                    elif event_type == 'click':
+                    elif event_type == 'click' and _campaign_tracking_enabled(cl.campaign, 'track_clicks'):
                         cl.last_clicked_at = now
                         cl.save(update_fields=['last_clicked_at'])
+                        from django.db import transaction
+                        transaction.on_commit(
+                            lambda cl=cl, now=now: _queue_outgoing_webhook(cl, 'email.clicked', now=now)
+                        )
                         if cl.current_step and cl.current_step.channel_type == 'CONDITION_CLICK':
                             _execute_condition_click_step(cl, cl.current_step, now=now)
             except Exception as e:
@@ -489,7 +571,7 @@ class DashboardAnalyticsView(APIView):
     Returns high-level aggregated metrics for the analytics page.
     Accepts ?days=N query param (default 30).
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsEmailVerified]
 
     def get(self, request, *args, **kwargs):
         from django.utils import timezone
@@ -634,87 +716,52 @@ class DashboardAnalyticsView(APIView):
         })
 
 
-class AIGenerateView(APIView):
+class CronTickView(APIView):
     """
-    POST /api/v1/campaigns/ai-generate/
-    Generate email content using the configured LLM provider for the campaign builder.
+    POST /api/v1/cron/tick/
+    Runs the campaign scheduler once: updates mailbox warm-up limits, sends due
+    sequence steps, then polls for replies and bounces. On web-only hosts,
+    call it every few minutes from an external scheduler in place of Celery
+    worker/beat. Requires the X-Cron-Secret header.
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [AllowAny]
+    authentication_classes = []
 
     def post(self, request, *args, **kwargs):
-        prompt = (request.data.get('prompt') or '').strip()
-        current_subject = request.data.get('subject', '')
-        current_body = request.data.get('body', '')
-        messages = request.data.get('messages', [])
-
-        if not prompt and not messages:
-            return Response({'error': 'prompt is required'}, status=status.HTTP_400_BAD_REQUEST)
-
-        # Backward-compatible fallback: when Gemini key is missing, return a
-        # deterministic local draft regardless of external provider env state.
-        if not (getattr(django_settings, 'GEMINI_API_KEY', '') or '').strip():
-            generated = self._build_fallback_content(request)
-            return Response(
-                {
-                    'assistant_message': 'Using fallback draft because AI API key is not configured.',
-                    'subject': current_subject or 'Quick idea for {{company}}',
-                    'body': current_body or (
-                        "Hi {{firstName}},\n\n"
-                        "I noticed your work at {{company}} and wanted to share a short idea that might help.\n"
-                        "Would you be open to a quick 10-minute chat this week?\n\n"
-                        "Best,\n"
-                        "Your Name"
-                    ),
-                    'generated': generated,
-                    'provider': 'fallback',
-                    'model': 'template',
-                    'fallback': True,
-                },
-                status=status.HTTP_200_OK,
-            )
-
-        from .ai import generate_email_chat_completion
-
-        try:
-            result = generate_email_chat_completion(
-                prompt=prompt,
-                current_subject=current_subject,
-                current_body=current_body,
-                messages=messages,
-            )
-            generated = f"SUBJECT: {result.get('subject', '')}\nBODY: {result.get('body', '')}"
-            result.setdefault('generated', generated)
-            result.setdefault('fallback', False)
-            return Response(result, status=status.HTTP_200_OK)
-        except ValueError as exc:
-            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-        except Exception as exc:
-            return Response(
-                {
-                    'error': 'AI generation failed',
-                    'detail': str(exc),
-                },
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
-
-    def _build_fallback_content(self, request):
-        subject = request.data.get('subject') or 'Quick idea for {{company}}'
-        body = request.data.get('body') or (
-            "Hi {{firstName}},\n\n"
-            "I noticed your work at {{company}} and wanted to share a short idea that might help.\n"
-            "Would you be open to a quick 10-minute chat this week?\n\n"
-            "Best,\n"
-            "Your Name"
+        from .tasks import (
+            check_imap_bounces,
+            poll_gmail_for_replies,
+            process_active_leads_once,
+            update_warmup_limits,
         )
-        return f"SUBJECT: {subject}\nBODY: {body}"
-    
+
+        if not _secret_matches(getattr(django_settings, 'CRON_SECRET', ''), request.headers.get('X-Cron-Secret')):
+            return Response({'detail': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
+
+        budget = int(getattr(django_settings, 'CRON_TICK_TIME_BUDGET_SECONDS', 60) or 0)
+        results = {}
+        try:
+            results['warmup'] = update_warmup_limits()
+        except Exception as exc:
+            logger.exception('Cron tick warmup failed')
+            results['warmup'] = f'error: {exc}'
+        results['processed_leads'] = process_active_leads_once(time_budget_seconds=budget or None)
+        for name, task in (('replies', poll_gmail_for_replies), ('bounces', check_imap_bounces)):
+            try:
+                results[name] = task()
+            except Exception as exc:
+                logger.exception('Cron tick %s failed', name)
+                results[name] = f'error: {exc}'
+        return Response(results)
+
+
 from django.http import HttpResponse
-from django.middleware.csrf import get_token
 from leads.models import Lead
-from .utils import verify_unsubscribe_token
+from .utils import read_click_token, verify_unsubscribe_token
 
 
-def _unsubscribe_page(title, message, extra_html=''):
+def _simple_page(title, message, extra_html=''):
+    """Minimal standalone page for links opened from emails (title and message are trusted text)."""
     return (
         '<!DOCTYPE html>'
         '<html lang="en">'
@@ -724,8 +771,9 @@ def _unsubscribe_page(title, message, extra_html=''):
         f'<title>{title} | LeadOrbit</title>'
         '<style>body{margin:0;font-family:Inter,system-ui,-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Ubuntu,sans-serif;background:#f8fafc;color:#111827;}'
         '.container{max-width:720px;margin:72px auto;padding:32px;background:#ffffff;border:1px solid #e5e7eb;border-radius:24px;box-shadow:0 20px 80px rgba(15,23,42,.08);}'
-        'h1{margin-top:0;font-size:2rem;color:#0f172a;}p{font-size:1rem;line-height:1.7;color:#475569;}'
+        'h1{margin-top:0;font-size:2rem;color:#0f172a;}p{font-size:1rem;line-height:1.7;color:#475569;overflow-wrap:anywhere;}'
         'button{margin-top:12px;border:0;border-radius:999px;background:#1d4ed8;color:#fff;font-weight:700;padding:12px 20px;cursor:pointer;}'
+        'a{color:#1d4ed8;}'
         '</style>'
         '</head>'
         f'<body><div class="container"><h1>{title}</h1><p>{message}</p>{extra_html}</div></body>'
@@ -733,8 +781,16 @@ def _unsubscribe_page(title, message, extra_html=''):
     )
 
 
+@csrf_exempt
+@require_http_methods(['GET', 'HEAD', 'POST'])
 def unsubscribe_view(request, lead_id, token):
-    """Public unsubscribe endpoint for GDPR/CAN-SPAM compliance."""
+    """
+    Public unsubscribe endpoint for GDPR/CAN-SPAM compliance.
+
+    The signed token in the URL is what authorizes the request, so the view is
+    CSRF-exempt: mail providers send RFC 8058 one-click unsubscribes as a bare
+    POST, without a CSRF token.
+    """
     verified = verify_unsubscribe_token(token)
 
     if not verified or str(verified) != str(lead_id):
@@ -752,24 +808,26 @@ def unsubscribe_view(request, lead_id, token):
         )
 
     if request.method != 'POST':
-        csrf_token = get_token(request)
         form = (
-            f'<form method="post" action="{request.path}">'
-            f'<input type="hidden" name="csrfmiddlewaretoken" value="{csrf_token}">'
+            f'<form method="post" action="{escape(request.path)}">'
             '<button type="submit">Confirm unsubscribe</button>'
             '</form>'
         )
-        html = _unsubscribe_page(
+        html = _simple_page(
             'Confirm unsubscribe',
             'Please confirm that you want to unsubscribe from future emails sent through LeadOrbit.',
             form,
         )
         return HttpResponse(html, content_type='text/html')
 
-    lead.global_unsubscribe = True
-    lead.save(update_fields=["global_unsubscribe"])
+    if not lead.global_unsubscribe:
+        lead.global_unsubscribe = True
+        lead.save(update_fields=["global_unsubscribe"])
 
-    html = _unsubscribe_page(
+    if request.POST.get("List-Unsubscribe") == "One-Click":
+        return HttpResponse(status=200, content_type="text/plain")
+
+    html = _simple_page(
         'Unsubscribed',
         'You have been unsubscribed from all future emails sent through LeadOrbit.',
         '<p>If you received this link by mistake, no further action is needed.</p>',
@@ -777,43 +835,58 @@ def unsubscribe_view(request, lead_id, token):
 
     return HttpResponse(html, content_type='text/html')
 
-# --- New ClickTrackingView (Issue #259) ---
 class ClickTrackingView(APIView):
     """
-    Unauthenticated endpoint to track email link clicks and redirect to the destination.
+    Unauthenticated endpoint that records an email link click and sends the
+    reader on to the link's destination (Issue #259).
     """
     permission_classes = [AllowAny]
+    authentication_classes = []
 
     def get(self, request, *args, **kwargs):
         signed_token = request.GET.get('t')
-        dest_url = request.GET.get('dest')
+        dest_url = (request.GET.get('dest') or '').strip()
 
         if not signed_token or not dest_url:
             return HttpResponseBadRequest("Missing tracking parameters.")
+        if urllib.parse.urlsplit(dest_url).scheme.lower() not in ('http', 'https'):
+            return HttpResponseBadRequest("Unsupported link destination.")
 
-        signer = Signer()
-        try:
-            # Decode and verify the token signature
-            unsigned_payload = signer.unsign(signed_token)
-            campaign_lead_id, step_id = unsigned_payload.split(':')
-        except (BadSignature, ValueError):
+        token = read_click_token(signed_token, dest_url)
+        if token is None:
             return HttpResponseBadRequest("Invalid or tampered tracking token.")
+        campaign_lead_id, _step_id, destination_verified = token
 
-        # Analytics ko update karna
         try:
-            lead = CampaignLead.objects.get(id=campaign_lead_id)
-            lead.last_clicked_at = timezone.now()
-            lead.save(update_fields=['last_clicked_at'])
+            lead = CampaignLead.objects.select_related('campaign', 'current_step').get(id=campaign_lead_id)
+            from .tasks import _campaign_tracking_enabled
 
-            # Optional: Agar conditionally aage badhana hai sequence ko
-            if lead.current_step and lead.current_step.channel_type == 'CONDITION_CLICK':
-                from .tasks import _execute_condition_click_step
-                _execute_condition_click_step(lead, lead.current_step, now=timezone.now())
+            if _campaign_tracking_enabled(lead.campaign, 'track_clicks'):
+                now = timezone.now()
+                lead.last_clicked_at = now
+                lead.save(update_fields=['last_clicked_at'])
+                from django.db import transaction
+                from .tasks import _queue_outgoing_webhook
+                transaction.on_commit(
+                    lambda: _queue_outgoing_webhook(lead, 'email.clicked', now=now)
+                )
 
-        except CampaignLead.DoesNotExist:
-            pass # Failsafe: Continue to redirect even if the lead was deleted
+                if lead.current_step and lead.current_step.channel_type == 'CONDITION_CLICK':
+                    from .tasks import _execute_condition_click_step
+                    _execute_condition_click_step(lead, lead.current_step, now=now)
+        except (CampaignLead.DoesNotExist, ValidationError):
+            pass  # Still send the reader on even if the lead was deleted.
 
-        # Original Destination par redirect karna
-        decoded_dest = urllib.parse.unquote(dest_url)
-        return HttpResponseRedirect(decoded_dest)
-# ------------------------------------------
+        if destination_verified:
+            return HttpResponseRedirect(dest_url)
+
+        # Links in emails sent before destinations were signed can't prove where
+        # they lead. Show the destination instead of redirecting blindly, so the
+        # endpoint can't be used to dress up phishing links.
+        safe_url = escape(dest_url)
+        html = _simple_page(
+            'Continue to link',
+            'This link goes to the address below. Continue only if you expected it.',
+            f'<p><a href="{safe_url}" rel="noopener noreferrer">{safe_url}</a></p>',
+        )
+        return HttpResponse(html, content_type='text/html')

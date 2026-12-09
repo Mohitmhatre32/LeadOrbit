@@ -2,12 +2,40 @@ from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from django.conf import settings
 from django.contrib.auth.password_validation import validate_password
+from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.mail import send_mail
 from .models import User
-from .permissions import IsOrgAdmin
+from .permissions import IsEmailVerified, IsOrgAdmin
 from .serializers import UserSerializer, RegisterSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
+
+EMAIL_VERIFICATION_SALT = 'email-verification'
+EMAIL_VERIFICATION_MAX_AGE = 60 * 60 * 24  # 24 hours
+
+
+def generate_email_verification_token(user):
+    return signing.dumps(
+        {'user_id': str(user.id), 'email': user.email},
+        salt=EMAIL_VERIFICATION_SALT,
+    )
+
+
+def send_verification_email(user):
+    token = generate_email_verification_token(user)
+    frontend_base = getattr(settings, 'FRONTEND_BASE_URL', 'http://127.0.0.1:8080').rstrip('/')
+    verify_url = f"{frontend_base}/email-verification.html?token={token}"
+    send_mail(
+        subject='Verify your LeadOrbit email address',
+        message=f'Click the link below to verify your email:\n\n{verify_url}',
+        from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', 'noreply@leadorbit.local'),
+        recipient_list=[user.email],
+        fail_silently=False,
+    )
+    return token
+
 
 class AuthViewSet(viewsets.GenericViewSet):
     @action(detail=False, methods=['post'], permission_classes=[AllowAny])
@@ -15,15 +43,90 @@ class AuthViewSet(viewsets.GenericViewSet):
         serializer = RegisterSerializer(data=request.data)
         if serializer.is_valid():
             user = serializer.save()
+            email_sent = True
+            try:
+                send_verification_email(user)
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning(
+                    'Failed to send verification email to %s: %s', user.email, exc
+                )
+                email_sent = False
             refresh = RefreshToken.for_user(user)
             return Response({
                 'user': UserSerializer(user).data,
                 'refresh': str(refresh),
                 'access': str(refresh.access_token),
+                'verification_email_sent': email_sent,
             }, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-    @action(detail=False, methods=['get', 'patch'], permission_classes=[IsAuthenticated])
+    @action(
+        detail=False,
+        methods=['post'],
+        url_path='resend-verification',
+        permission_classes=[AllowAny],
+    )
+    def resend_verification(self, request):
+        email = str((request.data or {}).get('email') or '').strip()
+        if not email:
+            return Response(
+                {'detail': 'Email is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        user = User.objects.filter(email__iexact=email).first()
+        if user and not user.is_email_verified:
+            try:
+                send_verification_email(user)
+            except Exception as exc:
+                return Response(
+                    {'detail': f'Failed to send verification email: {exc}'},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+        return Response(
+            {'detail': 'If an unverified account exists for this email, a verification link has been sent.'},
+            status=status.HTTP_200_OK,
+        )
+
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path=r'verify-email/(?P<token>[^/]+)',
+        permission_classes=[AllowAny],
+    )
+    def verify_email(self, request, token=None):
+        try:
+            payload = signing.loads(
+                token,
+                salt=EMAIL_VERIFICATION_SALT,
+                max_age=EMAIL_VERIFICATION_MAX_AGE,
+            )
+        except (signing.SignatureExpired, signing.BadSignature):
+            return Response(
+                {'detail': 'Invalid or expired verification token.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = User.objects.filter(
+            id=payload.get('user_id'),
+            email=payload.get('email'),
+        ).first()
+        if not user:
+            return Response(
+                {'detail': 'Invalid or expired verification token.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not user.is_email_verified:
+            user.is_email_verified = True
+            user.save(update_fields=['is_email_verified'])
+
+        return Response(
+            {'detail': 'Email verified successfully.', 'is_email_verified': True},
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=False, methods=['get', 'patch'], permission_classes=[IsAuthenticated, IsEmailVerified])
     def me(self, request):
         if request.method == 'PATCH':
             payload = request.data or {}
@@ -32,47 +135,49 @@ class AuthViewSet(viewsets.GenericViewSet):
             updates_made = False
             gemini_api_key = payload.get('gemini_api_key')
             enable_ai_personalization = payload.get('enable_ai_personalization')
+            organization = request.user.organization
+            org_fields = []
 
-            if organization_name is not None:
+            # Validate everything before saving anything, so a rejected request changes nothing.
+            if any(value is not None for value in (organization_name, gemini_api_key, enable_ai_personalization)):
                 if not IsOrgAdmin().has_permission(request, self):
                     return Response(
                         {'detail': 'Only organization admins can update organization settings.'},
                         status=status.HTTP_403_FORBIDDEN,
                     )
+            if organization_name is not None:
                 clean_name = str(organization_name).strip()
                 if not clean_name:
                     return Response(
                         {'organization_name': ['Organization name cannot be empty.']},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
-                request.user.organization.name = clean_name
-                request.user.organization.save(update_fields=['name'])
-                updates_made = True
+                organization.name = clean_name
+                org_fields.append('name')
             if gemini_api_key is not None:
-                if not IsOrgAdmin().has_permission(request, self):
-                    return Response(
-                        {'detail': 'Only organization admins can update organization settings.'},
-                        status=status.HTTP_403_FORBIDDEN,
-                    )
-                request.user.organization.gemini_api_key = str(gemini_api_key).strip() or None
-                request.user.organization.save(update_fields=['gemini_api_key'])
-                updates_made = True
-
+                # An empty string removes the saved key.
+                organization.gemini_api_key = str(gemini_api_key).strip() or None
+                org_fields.append('gemini_api_key')
             if enable_ai_personalization is not None:
-                if not IsOrgAdmin().has_permission(request, self):
-                    return Response(
-                        {'detail': 'Only organization admins can update organization settings.'},
-                        status=status.HTTP_403_FORBIDDEN,
-                    )
-                request.user.organization.enable_ai_personalization = bool(enable_ai_personalization)
-                request.user.organization.save(update_fields=['enable_ai_personalization'])
-                updates_made = True
+                organization.enable_ai_personalization = bool(enable_ai_personalization)
+                org_fields.append('enable_ai_personalization')
 
             if new_password:
+                # A stolen access token alone must not be enough to take over the account.
+                if not request.user.check_password(payload.get('current_password') or ''):
+                    return Response(
+                        {'current_password': ['Current password is incorrect.']},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 try:
                     validate_password(new_password, request.user)
                 except DjangoValidationError as exc:
                     return Response({'new_password': list(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
+
+            if org_fields:
+                organization.save(update_fields=org_fields)
+                updates_made = True
+            if new_password:
                 request.user.set_password(new_password)
                 request.user.save(update_fields=['password'])
                 updates_made = True

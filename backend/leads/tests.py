@@ -1,4 +1,11 @@
+from datetime import timedelta
+import uuid
+from unittest.mock import patch
+
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -88,6 +95,36 @@ class LeadImportTests(APITestCase):
         self.assertTrue(Lead.objects.filter(organization=self.organization, email='valid@example.com').exists())
         self.assertEqual(job.error_log[0]['error'], 'Invalid email format')
         self.assertEqual(job.error_log[1]['error'], 'Missing email address')
+
+    def test_import_placeholder_phone_is_not_saved_as_plus(self):
+        csv_data = (
+            "email,first_name,phone\n"
+            "na@example.com,NoPhone,N/A\n"
+            "dashes@example.com,Dashes,---\n"
+            "unknown@example.com,Unknown,unknown\n"
+        )
+        import_leads_from_csv(csv_data, str(self.organization.id))
+        for email in ('na@example.com', 'dashes@example.com', 'unknown@example.com'):
+            lead = Lead.objects.get(organization=self.organization, email=email)
+            self.assertIsNone(lead.phone)
+
+    def test_import_ten_digit_phone_gets_india_prefix(self):
+        csv_data = (
+            "email,first_name,phone\n"
+            "ten@example.com,Ten,9876543210\n"
+        )
+        import_leads_from_csv(csv_data, str(self.organization.id))
+        lead = Lead.objects.get(organization=self.organization, email='ten@example.com')
+        self.assertEqual(lead.phone, '+919876543210')
+
+    def test_import_international_phone_is_normalized(self):
+        csv_data = (
+            "email,first_name,phone\n"
+            "intl@example.com,Intl,+1 (555) 123-4567\n"
+        )
+        import_leads_from_csv(csv_data, str(self.organization.id))
+        lead = Lead.objects.get(organization=self.organization, email='intl@example.com')
+        self.assertEqual(lead.phone, '+15551234567')
 
 
 class LeadIsolationAPITests(APITestCase):
@@ -367,6 +404,20 @@ class LeadTagAssignTests(APITestCase):
         resp = self.client.post(self._url(), {'tag_ids': 'not-a-list'}, format='json')
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_assign_tags_invalid_uuid_returns_400_and_keeps_tags(self):
+        LeadTag.objects.create(lead=self.lead, tag=self.tag_a, organization=self.org)
+        self.client.force_authenticate(self.user)
+        resp = self.client.post(
+            self._url(),
+            {'tag_ids': [str(self.tag_b.id), 'not-a-uuid']},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            list(LeadTag.objects.filter(lead=self.lead).values_list('tag_id', flat=True)),
+            [self.tag_a.id],
+        )
+
     def test_lead_serializer_returns_tag_colors(self):
         LeadTag.objects.create(lead=self.lead, tag=self.tag_a, organization=self.org)
         self.client.force_authenticate(self.user)
@@ -461,3 +512,345 @@ class LeadFilterTests(APITestCase):
         resp = self._get()
         emails = {l['email'] for l in resp.data}
         self.assertNotIn('spy@example.com', emails)
+
+    def test_filter_by_valid_random_tag_uuid_returns_200(self):
+        resp = self._get(tags=str(uuid.uuid4()))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data, [])
+
+    def test_filter_by_invalid_tag_uuid_returns_400(self):
+        resp = self._get(tags='not-a-uuid')
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('tags', resp.data)
+
+    def test_filter_by_mixed_valid_and_invalid_tag_uuids_returns_400(self):
+        resp = self._get(tags=f'{uuid.uuid4()},not-a-uuid')
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('tags', resp.data)
+
+    def test_filter_by_invalid_created_after_returns_400(self):
+        for bad_date in ('2026-99-99', 'not-a-date'):
+            with self.subTest(bad_date=bad_date):
+                resp = self._get(created_after=bad_date)
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('created_after', resp.data)
+
+    def test_filter_by_invalid_created_before_returns_400(self):
+        for bad_date in ('2026-13-01', 'invalid'):
+            with self.subTest(bad_date=bad_date):
+                resp = self._get(created_before=bad_date)
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('created_before', resp.data)
+
+    def test_filter_by_valid_date_range(self):
+        today = timezone.localdate()
+        resp = self._get(
+            created_after=(today - timedelta(days=1)).isoformat(),
+            created_before=today.isoformat(),
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(resp.data), 4)
+
+        empty_resp = self._get(created_after=(today + timedelta(days=1)).isoformat())
+        self.assertEqual(empty_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(empty_resp.data, [])
+
+
+class LeadDataIntegrityTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Integrity Org')
+        self.user = _make_user(self.org)
+        self.client.force_authenticate(self.user)
+
+    def test_lead_creation_trims_string_fields(self):
+        lead = Lead.objects.create(
+            organization=self.org,
+            email='  trim@example.com  ',
+            first_name='  Priyanshi  ',
+            last_name='  Yadav  ',
+            company='  Example Inc  ',
+            phone='  1234567890  ',
+            linkedin_url='  https://example.com/profile  ',
+        )
+
+        self.assertEqual(lead.email, 'trim@example.com')
+        self.assertEqual(lead.first_name, 'Priyanshi')
+        self.assertEqual(lead.last_name, 'Yadav')
+        self.assertEqual(lead.company, 'Example Inc')
+        self.assertEqual(lead.phone, '1234567890')
+        self.assertEqual(lead.linkedin_url, 'https://example.com/profile')
+
+    def test_lead_update_trims_string_fields(self):
+        lead = _make_lead(self.org, 'update@example.com')
+        lead.first_name = '  Updated  '
+        lead.company = '  Updated Company  '
+        lead.save()
+        lead.refresh_from_db()
+
+        self.assertEqual(lead.first_name, 'Updated')
+        self.assertEqual(lead.company, 'Updated Company')
+
+    def test_creating_duplicate_lead_returns_400_instead_of_500(self):
+        _make_lead(self.org, 'Dana@Example.com')
+
+        resp = self.client.post('/api/v1/leads/', {'email': 'dana@example.com'}, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('email', resp.data)
+        self.assertEqual(Lead.objects.filter(organization=self.org).count(), 1)
+
+    def test_same_email_is_allowed_in_another_organization(self):
+        _make_lead(Organization.objects.create(name='Other Org'), 'dana@example.com')
+
+        resp = self.client.post('/api/v1/leads/', {'email': 'dana@example.com'}, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+
+    def test_updating_a_lead_does_not_conflict_with_itself(self):
+        lead = _make_lead(self.org, 'dana@example.com')
+
+        resp = self.client.patch(
+            f'/api/v1/leads/{lead.id}/', {'email': 'dana@example.com', 'company': 'Acme'}, format='json'
+        )
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+    def test_creating_duplicate_tag_returns_400_instead_of_500(self):
+        _make_tag(self.org, 'VIP')
+
+        resp = self.client.post('/api/v1/tags/', {'name': 'vip'}, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('name', resp.data)
+
+    def test_csv_upload_accepts_windows_1252_files(self):
+        content = 'email,first_name,company\njose@example.com,José,Café Ltd\n'.encode('cp1252')
+        upload = SimpleUploadedFile('excel-export.csv', content, content_type='text/csv')
+
+        resp = self.client.post('/api/v1/leads/import_csv/', {'file': upload}, format='multipart')
+
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED)
+        lead = Lead.objects.get(organization=self.org, email='jose@example.com')
+        self.assertEqual(lead.first_name, 'José')
+        self.assertEqual(lead.company, 'Café Ltd')
+
+    def test_csv_upload_rejects_oversized_files(self):
+        upload = SimpleUploadedFile('big.csv', b'email\nsomeone@example.com\n', content_type='text/csv')
+
+        with patch('leads.views.MAX_CSV_IMPORT_BYTES', 10):
+            resp = self.client.post('/api/v1/leads/import_csv/', {'file': upload}, format='multipart')
+
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(LeadImportJob.objects.filter(organization=self.org).exists())
+
+    def test_csv_import_updates_existing_lead_regardless_of_email_case(self):
+        _make_lead(self.org, 'dana@example.com', first_name='Old')
+
+        import_leads_from_csv('email,first_name\nDANA@Example.com,New\n', str(self.org.id))
+
+        leads = Lead.objects.filter(organization=self.org)
+        self.assertEqual(leads.count(), 1)
+        self.assertEqual(leads.get().first_name, 'New')
+
+    def test_listing_leads_does_not_query_tags_once_per_lead(self):
+        tag = _make_tag(self.org, 'VIP')
+
+        def add_tagged_leads(prefix, count):
+            for index in range(count):
+                lead = _make_lead(self.org, f'{prefix}{index}@example.com')
+                LeadTag.objects.create(organization=self.org, lead=lead, tag=tag)
+
+        def count_list_queries():
+            with CaptureQueriesContext(connection) as queries:
+                resp = self.client.get('/api/v1/leads/')
+            self.assertEqual(resp.status_code, status.HTTP_200_OK)
+            return len(queries.captured_queries)
+
+        add_tagged_leads('first', 2)
+        baseline = count_list_queries()
+        add_tagged_leads('more', 5)
+
+        self.assertEqual(count_list_queries(), baseline)
+
+
+class LeadNameCapitalizationTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Name Org')
+        self.user = _make_user(self.org, email='names@example.com')
+        self.client.force_authenticate(self.user)
+
+    def test_lowercase_names_are_capitalized_on_create(self):
+        lead = _make_lead(self.org, 'john@example.com', first_name='john', last_name='smith')
+
+        lead.refresh_from_db()
+        self.assertEqual(lead.first_name, 'John')
+        self.assertEqual(lead.last_name, 'Smith')
+
+    def test_each_name_part_is_capitalized(self):
+        lead = _make_lead(self.org, 'mj@example.com', first_name='mary-jane', last_name="o'neil van dyke")
+
+        self.assertEqual(lead.first_name, 'Mary-Jane')
+        self.assertEqual(lead.last_name, "O'Neil Van Dyke")
+
+    def test_unicode_apostrophes_and_hyphens_separate_name_parts(self):
+        lead = _make_lead(self.org, 'uni@example.com', first_name='mary‑jane', last_name='o’neil')
+
+        self.assertEqual(lead.first_name, 'Mary‑Jane')
+        self.assertEqual(lead.last_name, 'O’Neil')
+
+    def test_other_punctuation_separates_name_parts(self):
+        lead = _make_lead(self.org, 'punct@example.com', first_name='j.r.', last_name='anne/marie oʼneil')
+
+        self.assertEqual(lead.first_name, 'J.R.')
+        self.assertEqual(lead.last_name, 'Anne/Marie OʼNeil')
+
+    def test_combining_accents_stay_inside_name_part(self):
+        lead = _make_lead(self.org, 'jose@example.com', first_name='jóse', last_name='garcía-lópez')
+
+        self.assertEqual(lead.first_name, 'Jóse')
+        self.assertEqual(lead.last_name, 'García-López')
+
+    def test_combining_marks_outside_latin_ranges_stay_inside_name_part(self):
+        # U+0483 (Cyrillic titlo) is a combining mark outside the U+0300 block.
+        lead = _make_lead(self.org, 'cyr@example.com', first_name='а҃б')
+
+        self.assertEqual(lead.first_name, 'А҃б')
+
+    def test_capitalization_never_makes_a_name_longer(self):
+        # "ß".upper() is "SS"; uppercasing it would push a 100-char name past max_length.
+        long_name = 'ß' + 'a' * 99
+        lead = _make_lead(self.org, 'long@example.com', first_name=long_name, last_name='ŉoel')
+
+        lead.refresh_from_db()
+        self.assertEqual(lead.first_name, long_name)
+        self.assertEqual(len(lead.first_name), Lead._meta.get_field('first_name').max_length)
+        self.assertEqual(lead.last_name, 'ŉoel')
+
+    def test_capitalize_name_keeps_length_for_every_character(self):
+        from leads.models import capitalize_name
+
+        for codepoint in range(0x10000):
+            char = chr(codepoint)
+            if char.isalnum() and char == char.lower():
+                self.assertEqual(len(capitalize_name(char)), 1, msg=f'U+{codepoint:04X}')
+
+    def test_names_with_existing_capitals_are_left_alone(self):
+        lead = _make_lead(self.org, 'mc@example.com', first_name='DeShawn', last_name='McDonald')
+
+        self.assertEqual(lead.first_name, 'DeShawn')
+        self.assertEqual(lead.last_name, 'McDonald')
+
+    def test_empty_and_missing_names_are_unchanged(self):
+        lead = _make_lead(self.org, 'blank@example.com', first_name='', last_name=None)
+
+        self.assertEqual(lead.first_name, '')
+        self.assertIsNone(lead.last_name)
+
+    def test_names_are_capitalized_when_created_through_the_api(self):
+        resp = self.client.post(
+            '/api/v1/leads/',
+            {'email': 'api@example.com', 'first_name': 'ana', 'last_name': 'lopez'},
+            format='json',
+        )
+
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp.data['first_name'], 'Ana')
+        self.assertEqual(resp.data['last_name'], 'Lopez')
+
+    def test_names_are_capitalized_on_csv_import(self):
+        import_leads_from_csv('email,first_name,last_name\nlee@example.com,lee, chen \n', str(self.org.id))
+
+        lead = Lead.objects.get(organization=self.org, email='lee@example.com')
+        self.assertEqual(lead.first_name, 'Lee')
+        self.assertEqual(lead.last_name, 'Chen')
+
+
+class LeadScrapeTests(APITestCase):
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from tenants.models import Organization
+        User = get_user_model()
+        self.org = Organization.objects.create(name='Scrape Org')
+        self.other_org = Organization.objects.create(name='Other Org')
+        self.user = User.objects.create_user(
+            email='scraper@example.com',
+            password='password123',
+            organization=self.org,
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_start_scrape_job_and_status_and_history(self):
+        from unittest.mock import patch
+        from leads.models import LeadScrapeJob
+
+        with patch('leads.tasks.scrape_leads_task.delay') as mocked_delay:
+            res = self.client.post(
+                '/api/v1/leads/scrape/',
+                {'query': 'Software startups in Austin', 'limit': 25, 'sources': ['yellowpages']},
+                format='json',
+            )
+        self.assertEqual(res.status_code, 202)
+        job_id = res.data['id']
+        mocked_delay.assert_called_once_with(job_id)
+
+        status_res = self.client.get(f'/api/v1/leads/scrape/{job_id}/status/')
+        self.assertEqual(status_res.status_code, 200)
+        self.assertEqual(status_res.data['query'], 'Software startups in Austin')
+
+        history_res = self.client.get('/api/v1/leads/scrape/history/')
+        self.assertEqual(history_res.status_code, 200)
+        self.assertEqual(len(history_res.data), 1)
+
+        # Tenant isolation: cannot view another org's job
+        other_job = LeadScrapeJob.objects.create(organization=self.other_org, query='Other')
+        iso_res = self.client.get(f'/api/v1/leads/scrape/{other_job.id}/status/')
+        self.assertEqual(iso_res.status_code, 404)
+
+    def test_scrape_rate_limits_and_max_limit(self):
+        from leads.models import LeadScrapeJob
+
+        # Max 200 leads validation
+        res_max = self.client.post(
+            '/api/v1/leads/scrape/',
+            {'query': 'Dentists', 'limit': 201},
+            format='json',
+        )
+        self.assertEqual(res_max.status_code, 400)
+
+        # Concurrent job blocked
+        LeadScrapeJob.objects.create(organization=self.org, query='Running', status='RUNNING')
+        res_concurrent = self.client.post(
+            '/api/v1/leads/scrape/',
+            {'query': 'Plumbers', 'limit': 10},
+            format='json',
+        )
+        self.assertEqual(res_concurrent.status_code, 429)
+
+    def test_scrape_leads_task_deduplicates_and_inserts(self):
+        from unittest.mock import patch
+        from leads.models import Lead, LeadScrapeJob
+        from leads.tasks import scrape_leads_task
+
+        Lead.objects.create(organization=self.org, email='existing@acme.com', first_name='Old')
+        job = LeadScrapeJob.objects.create(
+            organization=self.org,
+            query='Acme leads',
+            limit=10,
+            sources=['yellowpages'],
+        )
+
+        extracted_payload = [
+            {'first_name': 'Old', 'last_name': 'Dup', 'email': 'existing@acme.com', 'company': 'Acme'},
+            {'first_name': 'Jane', 'last_name': 'Doe', 'email': 'jane@acme.com', 'company': 'Acme', 'phone': '555-0100'},
+        ]
+
+        with patch('leads.tasks._is_allowed_by_robots', return_value=True), \
+             patch('leads.tasks._fetch_page_html', return_value='<html><body>Acme</body></html>'), \
+             patch('leads.tasks._extract_leads_with_gemini', return_value=extracted_payload):
+            count = scrape_leads_task(str(job.id))
+
+        self.assertEqual(count, 1)
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'COMPLETED')
+        self.assertEqual(job.leads_found, 1)
+        self.assertTrue(Lead.objects.filter(organization=self.org, email='jane@acme.com').exists())
